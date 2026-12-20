@@ -1,0 +1,51 @@
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [app/*]
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: SAST_And_SCA
+    jobs:
+      - job: Security_Scans
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.12'
+          - script: |
+              cd app
+              pip install -r requirements.txt pytest bandit pip-audit
+              pytest
+              bandit -r src/ -ll
+              pip-audit -r requirements.txt
+            displayName: Unit Tests, SAST (Bandit) & SCA (pip-audit)
+
+  - stage: Build_And_Trivy
+    dependsOn: SAST_And_SCA
+    jobs:
+      - job: Container_Build_Scan
+        steps:
+          - script: |
+              docker build -t $(Build.Repository.Name):$(Build.BuildId) app/
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+              trivy image --severity CRITICAL,HIGH $(Build.Repository.Name):$(Build.BuildId)
+            displayName: Build & Trivy Container Scan
+
+  - stage: Deploy_And_DAST
+    dependsOn: Build_And_Trivy
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: Deploy_App
+        environment: production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: echo "Deploying $(Build.Repository.Name):$(Build.BuildId) to Azure..."
+                  displayName: Deploy to Azure
+                - script: |
+                    docker run --rm -t ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t $(APP_ENDPOINT_URL) || true
+                  displayName: DAST (OWASP ZAP Baseline)

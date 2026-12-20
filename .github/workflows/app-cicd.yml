@@ -1,0 +1,87 @@
+name: App CI/CD (SAST + SCA + Container Scan + Deploy + DAST)
+
+on:
+  push:
+    branches: ["main"]
+    paths: ["app/**"]
+  pull_request:
+    paths: ["app/**"]
+
+permissions:
+  contents: read
+  security-events: write
+
+env:
+  IMAGE_NAME: ${{ github.event.repository.name }}
+
+jobs:
+  sast-and-sca:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install & Test
+        working-directory: app
+        run: |
+          pip install -r requirements.txt pytest bandit pip-audit
+          pytest
+
+      - name: SAST - Bandit
+        working-directory: app
+        run: bandit -r src/ -ll
+
+      - name: SCA - pip-audit
+        working-directory: app
+        run: pip-audit -r requirements.txt
+
+      - name: SAST - Semgrep
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: p/python p/owasp-top-ten
+
+  build-and-scan:
+    needs: sast-and-sca
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker Image
+        run: docker build -t ${{ env.IMAGE_NAME }}:${{ github.sha }} app/
+
+      - name: SCA & Container Scan - Trivy
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+
+  deploy-and-dast:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: build-and-scan
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure
+        run: echo "Deploying ${{ env.IMAGE_NAME }}:${{ github.sha }} to Azure target..."
+
+      - name: DAST - OWASP ZAP Baseline
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target: ${{ vars.APP_ENDPOINT_URL || 'https://example.com' }}
+          fail_action: false
